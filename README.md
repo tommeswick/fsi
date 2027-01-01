@@ -24,14 +24,14 @@ This repository contains several cc files with the entire implementation, a para
 ```
 $ make release
 $ make
-$ ./step.fsi step-fsi.prm
+$ ./step.fsi parameters_FSI_1_2_3_benchmarks.prm
 ```
 
 ## MUMPS compile and run
 ```
 $ make release
 $ make
-$ mpirun -np [number proc] ./step-fsi step-fsi.prm
+$ mpirun -np [number proc] ./step-fsi parameters_FSI_1_2_3_benchmarks.prm
 ```
 
 # Credit and citation
