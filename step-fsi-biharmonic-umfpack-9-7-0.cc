@@ -1,11 +1,15 @@
 /** 
-    Author: Thomas Wick, 2016 
-    RICAM Linz  
+    Author: Thomas Wick, 2016 - 2027 
+    RICAM Linz 2014 - 2016
+	Ecole Polytechnique 2016 - 2017
+	Leibniz University Hannover 2017 - 2027
     March 18, 2016: Update of the original file from   
     
     http://media.archnumsoft.org/10305/         
     
-    in order to run with deal.II, version 8.3.0 
+    in order to run with deal.II, version 8.3.0
+
+	Update in May 2026 to deal.II, version 9.7.0
 
 */
 
