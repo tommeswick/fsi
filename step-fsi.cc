@@ -5,8 +5,8 @@
  AG Wissenschaftliches Rechnen (GWR)
  E-mail: thomas.wick@ifam.uni-hannover.de
 
- Date: Feb 05, 2025
- This code is based on the version deal.II.9.6.0.
+ Date: Jan 01, 2027
+ This code is based on the version deal.II.9.7.0.
 
  This code is a modification of 
  the ANS article open-source version:
@@ -30,7 +30,7 @@
 /**
   This code is licensed under the "GNU Lesser General Public License (LGPL)"
   with all information in LICENSE.
-  Copyright 2011-2021: Thomas Wick 
+  Copyright 2011-2027: Thomas Wick 
 */
 
 
@@ -50,8 +50,39 @@
 
 #include <deal.II/lac/block_vector.h>
 #include <deal.II/lac/full_matrix.h>
-#include <deal.II/lac/block_sparse_matrix.h>
-#include <deal.II/lac/sparse_direct.h>
+#include <deal.II/lac/dynamic_sparsity_pattern.h>
+#include <deal.II/lac/generic_linear_algebra.h>
+
+// MUMPS is accessed via PETSc or via Trilinos (Amesos), depending on
+// what is available in the installation of deal.II. 
+// By default, candi installs MUMPS with PETSc, but not with Trilinos.
+// The choice can be overridden with -DFSI_USE_TRILINOS.
+#if defined(DEAL_II_PETSC_WITH_MUMPS) && !defined(PETSC_USE_COMPLEX) && !defined(FSI_USE_TRILINOS)
+#  define FSI_USE_PETSC
+#  include <deal.II/lac/petsc_solver.h>
+#  include <deal.II/lac/petsc_vector.h>
+#elif defined(DEAL_II_WITH_TRILINOS)
+#  include <deal.II/lac/trilinos_vector.h>
+#else
+#  error "MUMPS is needed via PETSc or Trilinos: please re-configure deal.II"
+#endif
+
+// Matrix and vectors of the linear system (as in step-40)
+namespace LA
+{
+#ifdef FSI_USE_PETSC
+  using namespace dealii::LinearAlgebraPETSc;
+  using DirectSolver = dealii::PETScWrappers::SparseDirectMUMPS;
+#else
+  using namespace dealii::LinearAlgebraTrilinos;
+  using DirectSolver = dealii::TrilinosWrappers::SolverDirect;
+#endif
+}
+
+#include <deal.II/base/mpi.h>
+#include <deal.II/base/index_set.h>
+
+#include <memory>
 
 #include <deal.II/grid/tria.h>
 #include <deal.II/grid/grid_generator.h>
@@ -1069,6 +1100,10 @@ private:
   // Create system matrix, rhs and distribute degrees of freedom.
   void setup_system ();
 
+  // Removes the displacement test functions on the interface from
+  // the fluid mesh motion equation
+  void make_fluid_test_constraints ();
+
   // Assemble left and right hand side for Newton's method
   void assemble_system_matrix ();   
   void assemble_system_rhs ();
@@ -1093,8 +1128,7 @@ private:
 			      const unsigned int component) const;
   
   void compute_drag_lift_fsi_fluid_tensor ();
-  void compute_drag_lift_fsi_fluid_tensor_domain ();
-  void compute_drag_lift_fsi_fluid_tensor_domain_structure();
+  void compute_drag_lift_fluid_residual ();
 
   void compute_functional_values ();
   void compute_minimal_J();
@@ -1110,8 +1144,20 @@ private:
   FESystem<dim>        fe;
   DoFHandler<dim>      dof_handler;
   AffineConstraints<double>    constraints;  
-  BlockSparsityPattern      sparsity_pattern; 
-  BlockSparseMatrix<double> system_matrix;   
+
+  // Row (test function) constraints for the fluid cells: identical to
+  // 'constraints', but in addition the displacement test functions
+  // living on the fluid-structure interface are set to zero.
+  // See make_fluid_test_constraints().
+  AffineConstraints<double>    constraints_fluid_test;  
+
+  // The matrix is distributed row-wise among the MPI processes and
+  // is factorized with MUMPS (via PETSc or Trilinos). The mesh and all vectors 
+  // are stored completely on each process.
+  const MPI_Comm     mpi_communicator;
+  const unsigned int this_mpi_process;
+  IndexSet           locally_owned_dofs;
+  LA::MPI::SparseMatrix system_matrix;
   BlockVector<double> solution, newton_update, old_timestep_solution;
   BlockVector<double> system_rhs;
   
@@ -1136,9 +1182,9 @@ private:
  
   double force_structure_x, force_structure_y;
 
-  SparseDirectUMFPACK A_direct;
+  SolverControl direct_solver_control;
+  std::unique_ptr<LA::DirectSolver> A_direct;
   
-  double global_drag_lift_value;
   
   
 
@@ -1159,7 +1205,9 @@ FSI_ALE_Problem<dim>::FSI_ALE_Problem (const std::string &input_file)
 		    FE_Q<dim>(degree), dim,  // displacements		    
 		    FE_DGP<dim>(degree-1), 1),   // pressure
                 dof_handler (triangulation),
-		timer (std::cout, TimerOutput::summary, TimerOutput::cpu_times)		
+		mpi_communicator (MPI_COMM_WORLD),
+		this_mpi_process (Utilities::MPI::this_mpi_process (mpi_communicator)),
+		timer (std::cout, TimerOutput::summary, TimerOutput::wall_times)
 {}
 
 
@@ -1178,6 +1226,8 @@ template <int dim>
 void print_mesh_info(const Triangulation<dim> &triangulation,
                      const std::string &       filename)
 {
+    if (dealii::Utilities::MPI::this_mpi_process (MPI_COMM_WORLD) != 0)
+      return;
     //output mesh
     std::ofstream out(filename);
     GridOut       grid_out;
@@ -1299,8 +1349,14 @@ void FSI_ALE_Problem<dim>::setup_system ()
 {
   TimerOutput::Scope t(timer, "setup");
 
+  // The factorization refers to the old matrix and must be deleted first
+  A_direct.reset ();
   system_matrix.clear ();
   
+  // Each process assembles the cells of its own subdomain only
+  GridTools::partition_triangulation_zorder 
+    (Utilities::MPI::n_mpi_processes (mpi_communicator), triangulation);
+
   dof_handler.distribute_dofs (fe);  
   DoFRenumbering::Cuthill_McKee (dof_handler);
 
@@ -1324,6 +1380,8 @@ void FSI_ALE_Problem<dim>::setup_system ()
 					     constraints);
   }
   constraints.close ();
+
+  make_fluid_test_constraints ();
   
   std::vector<types::global_dof_index> dofs_per_block (3);
   dofs_per_block = DoFTools::count_dofs_per_fe_block (dof_handler, block_component);  
@@ -1339,33 +1397,19 @@ void FSI_ALE_Problem<dim>::setup_system ()
             << " (" << n_v << '+' << n_u << '+' << n_p <<  ')'
             << std::endl;
 
-
- 
-      
- {
-    BlockDynamicSparsityPattern csp (3,3);
-
-    csp.block(0,0).reinit (n_v, n_v);
-    csp.block(0,1).reinit (n_v, n_u);
-    csp.block(0,2).reinit (n_v, n_p);
-  
-    csp.block(1,0).reinit (n_u, n_v);
-    csp.block(1,1).reinit (n_u, n_u);
-    csp.block(1,2).reinit (n_u, n_p);
-  
-    csp.block(2,0).reinit (n_p, n_v);
-    csp.block(2,1).reinit (n_p, n_u);
-    csp.block(2,2).reinit (n_p, n_p);
- 
-    csp.collect_sizes();    
-  
-
-    DoFTools::make_sparsity_pattern (dof_handler, csp, constraints, false);
-
-    sparsity_pattern.copy_from (csp);
+  // Rows owned by this process: contiguous ranges, as required by PETSc
+  // (one process: all rows). 
+  // Rows of other processes are ignored by the sparsity pattern.
+  locally_owned_dofs 
+    = Utilities::MPI::create_evenly_distributed_partitioning 
+    (mpi_communicator, dof_handler.n_dofs());
+  {
+    DynamicSparsityPattern dsp (dof_handler.n_dofs(), dof_handler.n_dofs(), 
+				locally_owned_dofs);
+    DoFTools::make_sparsity_pattern (dof_handler, dsp, constraints, false);
+    system_matrix.reinit (locally_owned_dofs, locally_owned_dofs, dsp, 
+			  mpi_communicator);
   }
- 
- system_matrix.reinit (sparsity_pattern);
 
   // Actual solution at time step n
   solution.reinit (3);
@@ -1399,6 +1443,66 @@ void FSI_ALE_Problem<dim>::setup_system ()
   system_rhs.block(2).reinit (n_p);
 
   system_rhs.collect_sizes ();
+}
+
+
+// The fluid mesh motion equation is posed in the fluid domain only and
+// takes the solid displacement as Dirichlet datum on the interface:
+//
+//    (alpha_u/J grad u_f, grad phi^u_f)_{Omega_f} = 0   for all phi^u_f
+//    with phi^u_f = 0 on Gamma_i.
+//
+// Since u is one global H^1 function, the test functions of the interface 
+// nodes have support in both sub-domains. If they are kept in the fluid cells, 
+// the mesh motion equation acts as an artificial traction on the relation 
+// d_t u_s = v_s, i.e., we have a non-physical back coupling from the
+// fluid mesh to the solid, which is only small as long as alpha_u is small. 
+//
+// We therefore build a second constraints object, which is exclusively used for 
+// the ROWS (test functions) of the fluid cells. The COLUMNS (trial 
+// functions) are not touched: u_f = u_s on the interface still 
+// enters the mesh motion equation as data.
+// Going over the global dofs (rather than over the faces of a cell) also 
+// treats the fluid cells that touch the interface in one single vertex only.
+template <int dim>
+void FSI_ALE_Problem<dim>::make_fluid_test_constraints ()
+{
+  std::vector<bool> dof_touches_fluid (dof_handler.n_dofs(), false);
+  std::vector<bool> dof_touches_solid (dof_handler.n_dofs(), false);
+  std::vector<bool> dof_is_displacement (dof_handler.n_dofs(), false);
+
+  std::vector<types::global_dof_index> local_dof_indices (fe.dofs_per_cell);
+  for (const auto &cell : dof_handler.active_cell_iterators())
+    {
+      cell->get_dof_indices (local_dof_indices);
+      for (unsigned int i=0; i<fe.dofs_per_cell; ++i)
+	{
+	  const unsigned int comp_i = fe.system_to_component_index(i).first; 
+	  if (comp_i >= dim && comp_i < dim+dim)
+	    dof_is_displacement[local_dof_indices[i]] = true;
+
+	  if (cell->material_id() == 0)
+	    dof_touches_fluid[local_dof_indices[i]] = true;
+	  else 
+	    dof_touches_solid[local_dof_indices[i]] = true;
+	}
+    }
+
+  constraints_fluid_test.clear ();
+  unsigned int n_interface_dofs = 0;
+  for (types::global_dof_index i=0; i<dof_handler.n_dofs(); ++i)
+    if (dof_is_displacement[i] && dof_touches_fluid[i] && dof_touches_solid[i])
+      {
+	constraints_fluid_test.add_line (i);
+	++n_interface_dofs;
+      }
+  // All other lines (Dirichlet values, hanging nodes) as before
+  constraints_fluid_test.merge (constraints, 
+				AffineConstraints<double>::left_object_wins);
+  constraints_fluid_test.close ();
+
+  std::cout << "Interface displacement test functions removed: "
+	    << n_interface_dofs << std::endl;
 }
 
 
@@ -1509,6 +1613,9 @@ void FSI_ALE_Problem<dim>::assemble_system_matrix ()
   
   for (const auto &cell : dof_handler.active_cell_iterators())
     { 
+      if (cell->subdomain_id() != this_mpi_process)
+	continue;
+
       fe_values.reinit (cell);
       local_matrix = 0;
       
@@ -1772,8 +1879,12 @@ void FSI_ALE_Problem<dim>::assemble_system_matrix ()
 	  
 	  // This is the same as discussed in step-22:
 	  cell->get_dof_indices (local_dof_indices);
-	  constraints.distribute_local_to_global (local_matrix, local_dof_indices,
-						  system_matrix);
+	  // The only difference: rows and columns are treated with 
+	  // different constraints in order to remove the displacement
+	  // test functions on the interface.
+	  constraints_fluid_test.distribute_local_to_global (local_matrix, local_dof_indices,
+							     constraints, local_dof_indices,
+							     system_matrix);
 	  
 	  // Finally, we arrive at the end for assembling the matrix
 	  // for the fluid equations and step to the computation of the 
@@ -1866,6 +1977,15 @@ void FSI_ALE_Problem<dim>::assemble_system_matrix ()
 	} 
       // end cell
     }   
+
+  // The version of distribute_local_to_global() with different constraints for 
+  // rows and columns does not write diagonal entries into constrained rows. 
+  // The right hand side is zero therein.
+  system_matrix.compress (VectorOperation::add);
+  for (const types::global_dof_index i : locally_owned_dofs)
+    if (constraints.is_constrained (i))
+      system_matrix.set (i, i, 1.0);
+  system_matrix.compress (VectorOperation::insert);
 }
 
 
@@ -1936,6 +2056,9 @@ FSI_ALE_Problem<dim>::assemble_system_rhs ()
 
   for (const auto &cell : dof_handler.active_cell_iterators()) 
     { 
+      if (cell->subdomain_id() != this_mpi_process)
+	continue;
+
       fe_values.reinit (cell);	 
       local_rhs = 0;   	
       
@@ -2217,8 +2340,8 @@ FSI_ALE_Problem<dim>::assemble_system_rhs ()
 
 	  
 	  cell->get_dof_indices (local_dof_indices);
-	  constraints.distribute_local_to_global (local_rhs, local_dof_indices,
-						  system_rhs);
+	  constraints_fluid_test.distribute_local_to_global (local_rhs, local_dof_indices,
+							     system_rhs);
 	 
 	  // Finally, we arrive at the end for assembling 
 	  // the variational formulation for the fluid part and step to
@@ -2373,6 +2496,14 @@ FSI_ALE_Problem<dim>::assemble_system_rhs ()
 	}   
       
     }  // end cell
+
+  // Sum up the contributions of all processes
+  for (unsigned int b=0; b<system_rhs.n_blocks(); ++b)
+    Utilities::MPI::sum (ArrayView<const double> (system_rhs.block(b).begin(), 
+						  system_rhs.block(b).size()),
+			 mpi_communicator,
+			 ArrayView<double> (system_rhs.block(b).begin(), 
+					    system_rhs.block(b).size()));
 }
 
 
@@ -2505,20 +2636,34 @@ FSI_ALE_Problem<dim>::set_bc_in_subsequent_newton_iter ()
 
 // In this function, we solve the linear systems
 // inside the nonlinear Newton iteration. For simplicity we
-// use a direct solver from UMFPACK.
+// use a direct solver, namely MUMPS (via PETSc or Trilinos/Amesos).
 template <int dim>
 void 
 FSI_ALE_Problem<dim>::solve () 
 {
   TimerOutput::Scope t(timer, "Solve linear system.");
-  Vector<double> sol, rhs;    
-  sol = newton_update;    
-  rhs = system_rhs;
+  LA::MPI::Vector sol (locally_owned_dofs, mpi_communicator);
+  LA::MPI::Vector rhs (locally_owned_dofs, mpi_communicator);
+  for (const types::global_dof_index i : locally_owned_dofs)
+    rhs(i) = system_rhs(i);
+  rhs.compress (VectorOperation::insert);
   
-  //SparseDirectUMFPACK A_direct;
-  //A_direct.factorize(system_matrix);     
-  A_direct.vmult(sol,rhs); 
-  newton_update = sol;
+  // PETSc: the matrix is factorized in the first call for a new object A_direct, 
+  // further calls use this factorization again.
+#ifdef FSI_USE_PETSC
+  A_direct->solve (system_matrix, sol, rhs); 
+#else
+  A_direct->solve (sol, rhs); 
+#endif
+
+  // Not all interfaces report a failure of MUMPS. Hence, we check the residual.
+  LA::MPI::Vector res (locally_owned_dofs, mpi_communicator);
+  const double rhs_norm = rhs.l2_norm();
+  AssertThrow (system_matrix.residual (res, sol, rhs) <= 1.0e-6 * rhs_norm,
+	       ExcMessage ("MUMPS did not solve the linear system."));
+
+  // Collect the entire solution on each process
+  newton_update = Vector<double> (sol);
   
   constraints.distribute (newton_update);
 }
@@ -2586,7 +2731,19 @@ void FSI_ALE_Problem<dim>::newton_iteration (const double time)
 	{
 	  assemble_system_matrix ();
 	  // Only factorize when matrix is re-built
-	  A_direct.factorize(system_matrix);     
+	  {
+	    // Attention: we need a new object for each new matrix. Otherwise, PETSc 
+	    // keeps the old factorization, and Trilinos crashes (deal.II 9.6).
+#ifdef FSI_USE_PETSC
+	    A_direct = std::make_unique<LA::DirectSolver> (direct_solver_control);
+#else
+	    A_direct = std::make_unique<LA::DirectSolver> 
+	      (direct_solver_control,
+	       LA::DirectSolver::AdditionalData (false, "Amesos_Mumps"));
+	    TimerOutput::Scope t(timer, "Factorize (MUMPS).");
+	    A_direct->initialize (system_matrix);
+#endif
+	  }     
 	}	
 
       // Solve Ax = b
@@ -2637,6 +2794,9 @@ void
 FSI_ALE_Problem<dim>::output_results (const unsigned int refinement_cycle,
 			      const BlockVector<double> output_vector)  const
 {
+  if (this_mpi_process != 0)
+    return;
+
 
   std::vector<std::string> solution_names; 
   solution_names.push_back ("x_velo");
@@ -2728,10 +2888,16 @@ void FSI_ALE_Problem<dim>::compute_drag_lift_fsi_fluid_tensor()
 
        // First, we are going to compute the forces that
        // act on the cylinder. We notice that only the fluid 
-       // equations are defined here.
+       // equations are defined here. 
+       // Attention: in fsi.inp, the color 81 does not only denote the 
+       // clamped edge of the beam but also the two adjacent arcs of the cylinder,
+       // which are in contact with the fluid. Thus, we need to 
+       // integrate over 80 and 81, but only as seen from fluid cells.
        for (unsigned int face=0; face<GeometryInfo<dim>::faces_per_cell; ++face)
-	 if (cell->face(face)->at_boundary() && 
-	     cell->face(face)->boundary_id()==80)
+	 if (cell->material_id() == 0 &&
+	     cell->face(face)->at_boundary() && 
+	     (cell->face(face)->boundary_id()==80 ||
+	      cell->face(face)->boundary_id()==81))
 	   {
 	     fe_face_values.reinit (cell, face);
 	     fe_face_values.get_function_values (solution, face_solution_values);
@@ -2777,7 +2943,7 @@ void FSI_ALE_Problem<dim>::compute_drag_lift_fsi_fluid_tensor()
 		   fe_face_values.normal_vector(q_point)* fe_face_values.JxW(q_point); 
 		 
 	       }
-	   } // end boundary 80 for fluid
+	   } // end boundary 80 and 81 for fluid
        
        // Now, we compute the forces that act on the beam. Here,
        // we have two possibilities as already discussed in the paper.
@@ -2841,363 +3007,144 @@ void FSI_ALE_Problem<dim>::compute_drag_lift_fsi_fluid_tensor()
    std::cout << "Face lift:   " << time << "   " << drag_lift_value[1] << std::endl;
 }
 
+// Alternative evaluation of drag and lift as domain integrals (Babuska-Miller
+// trick, variationally consistent forces): 
+// we test the discrete momentum equation of the FLUID with a finite element 
+// function that is one on the entire wetted surface S (cylinder and 
+// beam) and that vanishes in all other nodes. By partial integration
+//
+//   F = -int_S J sigma F^{-T} n_f ds = -[momentum residual of the fluid](phi_S).
+//
+// The time derivative and the ALE convection term must not be 
+// neglected for non-stationary problems. Moreover, the solid equations do not enter: 
+// the reaction force at the clamped edge equals the fluid force on the beam 
+// only in the stationary case, because otherwise the beam's inertia contributes.
+//
+// The terms are the same as in assemble_system_rhs(), divided by the time step size. 
+// Consequently, for theta < 1, viscous and convective parts are averaged over the 
+// time interval, whereas the pressure is the implicit one.
 template <int dim>
-void FSI_ALE_Problem<dim>::compute_drag_lift_fsi_fluid_tensor_domain()
+void FSI_ALE_Problem<dim>::compute_drag_lift_fluid_residual()
 {
+  const QGauss<dim> quadrature_formula (parameters.degree+2);
+  FEValues<dim> fe_values (fe, quadrature_formula,
+			   update_values | update_gradients | update_JxW_values);
 
-  unsigned int drag_lift_select = 0;
-  double drag_lift_constant = 1.0;
+  const unsigned int dofs_per_cell = fe.dofs_per_cell;
+  const unsigned int n_q_points    = quadrature_formula.size();
 
-  double  value = 0.0;
-  system_rhs = 0;
-  const QGauss<dim> quadrature_formula (3);
-   FEValues<dim>     fe_values (fe, quadrature_formula,
-				update_values |
-				update_gradients |
-				update_JxW_values |
-				update_quadrature_points);
+  const FEValuesExtractors::Vector velocities (0);
 
-   const unsigned int dofs_per_cell = fe.dofs_per_cell;
-   const unsigned int n_q_points    = quadrature_formula.size();
+  std::vector<types::global_dof_index> local_dof_indices (dofs_per_cell);
+  std::vector<types::global_dof_index> face_dof_indices (fe.dofs_per_face);
 
-   const FEValuesExtractors::Vector velocities (0);
-  const FEValuesExtractors::Vector displacements (dim); 
-  const FEValuesExtractors::Scalar pressure (dim+dim); 
+  // Nodal values of phi_S (for drag and lift at the same time,
+  // because each velocity dof belongs to one component only)
+  Vector<double> phi_S (dof_handler.n_dofs());
+  for (const auto &cell : dof_handler.active_cell_iterators())
+    if (cell->material_id() == 0)
+      for (unsigned int face=0; face<GeometryInfo<dim>::faces_per_cell; ++face)
+	{
+	  const bool on_cylinder = (cell->face(face)->at_boundary() &&
+				    (cell->face(face)->boundary_id() == 80 ||
+				     cell->face(face)->boundary_id() == 81));
+	  const bool on_interface = (!cell->face(face)->at_boundary() &&
+				     cell->neighbor(face)->material_id() == 1);
+	  if (on_cylinder || on_interface)
+	    {
+	      cell->face(face)->get_dof_indices (face_dof_indices);
+	      for (unsigned int i=0; i<fe.dofs_per_face; ++i)
+		if (fe.face_system_to_component_index(i).first < dim)
+		  phi_S(face_dof_indices[i]) = 1.0;
+	    }
+	}
 
+  // phi_S must be continuous on locally refined meshes
+  AffineConstraints<double> hanging_node_constraints;
+  DoFTools::make_hanging_node_constraints (dof_handler, hanging_node_constraints);
+  hanging_node_constraints.close ();
+  hanging_node_constraints.distribute (phi_S);
 
+  std::vector<Vector<double> > 
+    values (n_q_points, Vector<double> (dim+dim+1)),
+    old_values (n_q_points, Vector<double> (dim+dim+1));
+  std::vector<std::vector<Tensor<1,dim> > > 
+    grads (n_q_points, std::vector<Tensor<1,dim> > (dim+dim+1)),
+    old_grads (n_q_points, std::vector<Tensor<1,dim> > (dim+dim+1));
 
-   Vector<double> local_rhs (dofs_per_cell);
-   std::vector<types::global_dof_index> local_dof_indices (dofs_per_cell);
+  Tensor<1,dim> drag_lift_value;
 
-   std::vector<Vector<double> > old_solution_values (n_q_points, Vector<double> (dim+dim+1));
+  for (const auto &cell : dof_handler.active_cell_iterators())
+    if (cell->material_id() == 0)
+      {
+	cell->get_dof_indices (local_dof_indices);
 
-   std::vector<std::vector<Tensor<1,dim> > > 
-     old_solution_grads (n_q_points, std::vector<Tensor<1,dim> > (dim+dim+1));
+	bool cell_contributes = false;
+	for (unsigned int i=0; i<dofs_per_cell; ++i)
+	  if (phi_S(local_dof_indices[i]) != 0.0)
+	    cell_contributes = true;
+	if (!cell_contributes)
+	  continue;
 
-   for (const auto &cell : dof_handler.active_cell_iterators())
-   {
-     local_rhs = 0;
+	fe_values.reinit (cell);
+	fe_values.get_function_values (solution, values);
+	fe_values.get_function_gradients (solution, grads);
+	fe_values.get_function_values (old_timestep_solution, old_values);
+	fe_values.get_function_gradients (old_timestep_solution, old_grads);
 
-     fe_values.reinit (cell);
-     fe_values.get_function_values (solution, old_solution_values);
-     fe_values.get_function_gradients (solution, old_solution_grads);
+	for (unsigned int q=0; q<n_q_points; ++q)
+	  {
+	    const Tensor<2,dim> pI     = ALE_Transformations::get_pI<dim> (q, values);
+	    const Tensor<1,dim> v      = ALE_Transformations::get_v<dim> (q, values);
+	    const Tensor<1,dim> u      = ALE_Transformations::get_u<dim> (q, values);
+	    const Tensor<2,dim> grad_v = ALE_Transformations::get_grad_v<dim> (q, grads);
+	    const Tensor<2,dim> F      = ALE_Transformations::get_F<dim> (q, grads);
+	    const Tensor<2,dim> F_Inverse   = ALE_Transformations::get_F_Inverse<dim> (F);
+	    const Tensor<2,dim> F_Inverse_T = ALE_Transformations::get_F_Inverse_T<dim> (F_Inverse);
+	    const double        J      = ALE_Transformations::get_J<dim> (F);
 
-     for (unsigned int q=0; q<n_q_points; ++q)
-       {
-	 const Tensor<2,dim> pI = ALE_Transformations
-		::get_pI<dim> (q, old_solution_values);
-	      
-	      const Tensor<1,dim> v = ALE_Transformations
-		::get_v<dim> (q, old_solution_values);
-	      
-	      const Tensor<2,dim> grad_v = ALE_Transformations 
-		::get_grad_v<dim> (q, old_solution_grads);
-	      
-	      const Tensor<2,dim> grad_v_T = ALE_Transformations
-		::get_grad_v_T<dim> (grad_v);
-	      
-	      const Tensor<2,dim> F = ALE_Transformations
-		::get_F<dim> (q, old_solution_grads);	       	     
-	      
-	      const Tensor<2,dim> F_Inverse = ALE_Transformations
-		::get_F_Inverse<dim> (F);
-	      
-	      const Tensor<2,dim> F_Inverse_T = ALE_Transformations
-		::get_F_Inverse_T<dim> (F_Inverse);
-	      
-	      const double J = ALE_Transformations
-		::get_J<dim> (F);
-	     
+	    const Tensor<1,dim> old_v      = ALE_Transformations::get_v<dim> (q, old_values);
+	    const Tensor<1,dim> old_u      = ALE_Transformations::get_u<dim> (q, old_values);
+	    const Tensor<2,dim> old_grad_v = ALE_Transformations::get_grad_v<dim> (q, old_grads);
+	    const Tensor<2,dim> old_F      = ALE_Transformations::get_F<dim> (q, old_grads);
+	    const Tensor<2,dim> old_F_Inverse   = ALE_Transformations::get_F_Inverse<dim> (old_F);
+	    const Tensor<2,dim> old_F_Inverse_T = ALE_Transformations::get_F_Inverse_T<dim> (old_F_Inverse);
+	    const double        old_J      = ALE_Transformations::get_J<dim> (old_F);
 
-	      // This is the fluid stress tensor in ALE formulation
-	      const Tensor<2,dim> sigma_ALE = NSE_in_ALE
-		::get_stress_fluid_except_pressure_ALE<dim> 
-		(density_fluid, viscosity, grad_v, grad_v_T, F_Inverse, F_Inverse_T );
-	      
+	    const Tensor<2,dim> stress 
+	      = -J * pI * F_Inverse_T
+	      + theta * J * NSE_in_ALE::get_stress_fluid_except_pressure_ALE<dim> 
+	      (density_fluid, viscosity, grad_v, transpose(grad_v), 
+	       F_Inverse, F_Inverse_T) * F_Inverse_T
+	      + (1.0-theta) * old_J * NSE_in_ALE::get_stress_fluid_except_pressure_ALE<dim> 
+	      (density_fluid, viscosity, old_grad_v, transpose(old_grad_v), 
+	       old_F_Inverse, old_F_Inverse_T) * old_F_Inverse_T;
 
-	   Tensor<2,dim> stress_fluid;
-	      stress_fluid.clear();
-	      stress_fluid = (J * sigma_ALE * F_Inverse_T);
-	      
+	    const Tensor<1,dim> inertia_and_convection 
+	      = density_fluid * 
+	      ((J + old_J)/2.0 * (v - old_v)/timestep
+	       + theta * J * (grad_v * F_Inverse * v)
+	       + (1.0-theta) * old_J * (old_grad_v * old_F_Inverse * old_v)
+	       - J * (grad_v * F_Inverse * (u - old_u))/timestep);
 
-	   Tensor<2,dim> fluid_pressure;
-	      fluid_pressure.clear();
-	      fluid_pressure = (-pI * J * F_Inverse_T);
-	      
+	    for (unsigned int i=0; i<dofs_per_cell; ++i)
+	      {
+		const double weight = phi_S(local_dof_indices[i]);
+		if (weight == 0.0)
+		  continue;
 
-	 Tensor<1,dim> convection_fluid;
-	 convection_fluid.clear();
-	 convection_fluid = density_fluid * J * (grad_v * F_Inverse * v);
+		const unsigned int comp_i = fe.system_to_component_index(i).first;
+		drag_lift_value[comp_i] 
+		  -= weight * (inertia_and_convection * fe_values[velocities].value (i, q) +
+			       scalar_product (stress, fe_values[velocities].gradient (i, q))
+			       ) * fe_values.JxW(q);
+	      }
+	  }
+      }
 
-	 // Divergence of the fluid in the ALE formulation
-	 const double incompressiblity_fluid = NSE_in_ALE
-	   ::get_Incompressibility_ALE<dim> (q, old_solution_grads);
-	    
-
-	 
-	 for (unsigned int i=0; i<dofs_per_cell; ++i)
-	   {
-	     const unsigned int comp_i = fe.system_to_component_index(i).first;
-	     
-	     if (comp_i == 0 || comp_i == 1)
-	       {   		  
-		 const Tensor<1,dim> phi_i_v = fe_values[velocities].value (i, q);
-		 const Tensor<2,dim> phi_i_grads_v = fe_values[velocities].gradient (i, q);
-		 
-		 local_rhs(i) -= (convection_fluid * phi_i_v +
-				  scalar_product(fluid_pressure, phi_i_grads_v) +
-				  scalar_product(stress_fluid, phi_i_grads_v) 						
-				  ) *  fe_values.JxW(q);
-		 
-	       }		
-	     else if (comp_i == 2 || comp_i == 3)
-	       {	
-		 
-	       }  
-	     else if (comp_i == 4)
-	       {
-		 const double phi_i_p = fe_values[pressure].value (i, q);
-		 local_rhs(i) -= (incompressiblity_fluid * phi_i_p) *  fe_values.JxW(q);
-	       }
-	   }
-       }  // end q_points
-     
-     cell->get_dof_indices (local_dof_indices);
-     
-     for (unsigned int i=0; i<dofs_per_cell; ++i)
-       system_rhs(local_dof_indices[i]) += local_rhs(i);
-
-   }  // end cell
-
-
-
-   std::vector<bool> component_mask (dim+dim+1, true);
-   component_mask[dim] = false;
-    component_mask[dim+1] = true;
-    component_mask[dim+dim] = true;  //pressure
-
-   std::map<types::global_dof_index, double> boundary_values;
-   VectorTools::interpolate_boundary_values (dof_handler,
-					     80,
-					     ComponentSelectFunction<dim>(drag_lift_select, drag_lift_constant,dim+dim+1),
-					     boundary_values,
-					     component_mask);
-
-
-   VectorTools::interpolate_boundary_values (dof_handler,
-       0,
-       dealii::Functions::ZeroFunction<dim>(dim+dim+1),
-       boundary_values,
-       component_mask);
-
-   VectorTools::interpolate_boundary_values (dof_handler,
-       1,
-       dealii::Functions::ZeroFunction<dim>(dim+dim+1),
-       boundary_values,
-       component_mask);
-
-   VectorTools::interpolate_boundary_values (dof_handler,
-       2,
-       dealii::Functions::ZeroFunction<dim>(dim+dim+1),
-       boundary_values,
-       component_mask);
-
-   VectorTools::interpolate_boundary_values (dof_handler,
-       81,
-       dealii::Functions::ZeroFunction<dim>(dim+dim+1),
-       boundary_values,
-       component_mask);
-
-   value = 0.;
-
-   for(std::map<types::global_dof_index, double>::const_iterator 
-p=boundary_values.begin(); p!=boundary_values.end(); p++)
-   {
-     value += p->second * system_rhs(p->first);
-   }
-
-
-   global_drag_lift_value += value;
-
+  std::cout << "Domain drag: " << time << "   " << drag_lift_value[0] << std::endl;
+  std::cout << "Domain lift: " << time << "   " << drag_lift_value[1] << std::endl;
 }
-
-
-
-template <int dim>
-void FSI_ALE_Problem<dim>::compute_drag_lift_fsi_fluid_tensor_domain_structure()
-{
-
-  unsigned int drag_lift_select = 0;
-  double drag_lift_constant = 1.0;
-
-  double  value = 0.0;
-  system_rhs = 0;
-  const QGauss<dim> quadrature_formula (3);
-   FEValues<dim>     fe_values (fe, quadrature_formula,
-				update_values |
-				update_gradients |
-				update_JxW_values |
-				update_quadrature_points);
-
-   const unsigned int dofs_per_cell = fe.dofs_per_cell;
-   const unsigned int n_q_points    = quadrature_formula.size();
-
-   const FEValuesExtractors::Vector velocities (0);
-  const FEValuesExtractors::Vector displacements (dim); 
-  const FEValuesExtractors::Scalar pressure (dim+dim); 
-
-
-
-   Vector<double> local_rhs (dofs_per_cell);
-   std::vector<types::global_dof_index> local_dof_indices (dofs_per_cell);
-
-   std::vector<Vector<double> > old_solution_values (n_q_points, Vector<double> (dim+dim+1));
-
-   std::vector<std::vector<Tensor<1,dim> > > 
-     old_solution_grads (n_q_points, std::vector<Tensor<1,dim> > (dim+dim+1));
-
-   for (const auto &cell : dof_handler.active_cell_iterators())
-   {
-     local_rhs = 0;
-
-     fe_values.reinit (cell);
-     fe_values.get_function_values (solution, old_solution_values);
-     fe_values.get_function_gradients (solution, old_solution_grads);
-
-     if (cell->material_id() == 1)
-     for (unsigned int q=0; q<n_q_points; ++q)
-       {
-	      const Tensor<2,dim> F = ALE_Transformations
-		::get_F<dim> (q, old_solution_grads);
-	      
-	      const Tensor<2,dim> F_T = ALE_Transformations
-		::get_F_T<dim> (F);
-	      
-	      const Tensor<2,dim> Identity = ALE_Transformations
-		::get_Identity<dim> ();
-	      
-	      const Tensor<2,dim> F_Inverse = ALE_Transformations
-		::get_F_Inverse<dim> (F);
-	      
-	      const Tensor<2,dim> F_Inverse_T = ALE_Transformations
-		::get_F_Inverse_T<dim> (F_Inverse);
-	      
-	      const double J = ALE_Transformations
-		::get_J<dim> (F);
-	      
-	      const Tensor<2,dim> E = Structure_Terms_in_ALE
-		::get_E<dim> (F_T, F, Identity);
-	      
-	      const double tr_E = Structure_Terms_in_ALE
-		::get_tr_E<dim> (E);
-
-
-	  // STVK structure model
-	      Tensor<2,dim> sigma_structure_ALE;
-	      sigma_structure_ALE.clear();
-	      sigma_structure_ALE = (1.0/J *
-				     F * (lame_coefficient_lambda *
-					  tr_E * Identity +
-					  2 * lame_coefficient_mu *
-					  E) * 
-				     F_T);
-	      
-
-	 Tensor<2,dim> stress_term;
-	 stress_term.clear();
-	 stress_term = (J * sigma_structure_ALE * F_Inverse_T);
-	      
-
-	 
-	 for (unsigned int i=0; i<dofs_per_cell; ++i)
-	   {
-	     const unsigned int comp_i = fe.system_to_component_index(i).first;
-	     
-	     if (comp_i == 0 || comp_i == 1)
-	       {   		  
-		 const Tensor<2,dim> phi_i_grads_v = fe_values[velocities].gradient (i, q);
-		 
-		 local_rhs(i) -= (scalar_product(stress_term,phi_i_grads_v) 
-				  ) * fe_values.JxW(q);
-		 
-	       }		
-	     else if (comp_i == 2 || comp_i == 3)
-	       {	
-		 
-	       }  
-	     else if (comp_i == 4)
-	       {
-	
-	       }
-	   }
-       }  // end q_points
-     
-     cell->get_dof_indices (local_dof_indices);
-     
-     for (unsigned int i=0; i<dofs_per_cell; ++i)
-       system_rhs(local_dof_indices[i]) += local_rhs(i);
-
-   }  // end cell
-
-
-
-   std::vector<bool> component_mask (dim+dim+1, true);
-   component_mask[dim] = false;
-    component_mask[dim+1] = true;
-    component_mask[dim+dim] = true;  //pressure
-
-   std::map<types::global_dof_index, double> boundary_values;
-
-   VectorTools::interpolate_boundary_values (dof_handler,
-					     81,
-					     ComponentSelectFunction<dim>(drag_lift_select, drag_lift_constant,dim+dim+1),
-					     boundary_values,
-					     component_mask);
-
-   VectorTools::interpolate_boundary_values (dof_handler,
-					     80,
-					     dealii::Functions::ZeroFunction<dim>(dim+dim+1),
-					     boundary_values,
-					     component_mask);
-
-
-   VectorTools::interpolate_boundary_values (dof_handler,
-       0,
-       dealii::Functions::ZeroFunction<dim>(dim+dim+1),
-       boundary_values,
-       component_mask);
-
-   VectorTools::interpolate_boundary_values (dof_handler,
-       1,
-       dealii::Functions::ZeroFunction<dim>(dim+dim+1),
-       boundary_values,
-       component_mask);
-
-   VectorTools::interpolate_boundary_values (dof_handler,
-       2,
-       dealii::Functions::ZeroFunction<dim>(dim+dim+1),
-       boundary_values,
-       component_mask);
-
-
-   value = 0.;
-
-   for(std::map<types::global_dof_index, double>::const_iterator 
-p=boundary_values.begin(); p!=boundary_values.end(); p++)
-   {
-     value += p->second * system_rhs(p->first);
-   }
-
-
-   global_drag_lift_value += value;
-
-
-}
-
-
-
-
-
 
 
 template <int dim>
@@ -3269,10 +3216,7 @@ void FSI_ALE_Problem<dim>::compute_functional_values()
   compute_drag_lift_fsi_fluid_tensor();
 
   // Compute drag and lift via domain integral
-  global_drag_lift_value = 0.0;
-  compute_drag_lift_fsi_fluid_tensor_domain();
-  compute_drag_lift_fsi_fluid_tensor_domain_structure();
-  std::cout << "Domain drag: " << time << "   "  << global_drag_lift_value << std::endl;
+  compute_drag_lift_fluid_residual();
 
   std::cout << "------------------" << std::endl;
   compute_minimal_J();
@@ -3303,7 +3247,12 @@ void FSI_ALE_Problem<dim>::refine_mesh()
   triangulation.execute_coarsening_and_refinement ();
   setup_system ();
   
+#if DEAL_II_VERSION_GTE(9,7,0)
+  // The interface has changed in deal.II 9.7
+  solution_transfer.interpolate(solution); 
+#else
   solution_transfer.interpolate(tmp_solution, solution); 
+#endif
 
 }
 
@@ -3368,8 +3317,10 @@ void FSI_ALE_Problem<dim>::run ()
       
       // Compute next time step
       old_timestep_solution = solution;
-      newton_iteration (time);   
+      // The equations are solved at the new time point t_n. Therefore, 
+      // the time is updated before the inflow profile is evaluated.
       time += timestep;
+      newton_iteration (time);   
 	
       // Compute functional values: dx, dy, drag, lift
       std::cout << std::endl;
@@ -3405,8 +3356,22 @@ void FSI_ALE_Problem<dim>::run ()
 
 // The main function looks almost the same
 // as in all other deal.II tuturial steps. 
-int main () 
+int main (int argc, char *argv[]) 
 {
+  // MPI is also needed for one process. MUMPS is parallelized with MPI, 
+  // i.e., one thread per process.
+  dealii::Utilities::MPI::MPI_InitFinalize mpi_initialization (argc, argv, 1);
+
+  // Only the first process prints to the screen
+  if (dealii::Utilities::MPI::this_mpi_process (MPI_COMM_WORLD) != 0)
+    std::cout.setstate (std::ios_base::failbit);
+
+#ifdef FSI_USE_PETSC
+  std::cout << "Linear solver: MUMPS via PETSc" << std::endl;
+#else
+  std::cout << "Linear solver: MUMPS via Trilinos (Amesos)" << std::endl;
+#endif
+
   try
     {
       dealii::deallog.depth_console (0);
