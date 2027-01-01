@@ -2,7 +2,7 @@
 # FSI 1,2,3 benchmarks in deal.II
 # http://media.archnumsoft.org/10305/
 # Thomas Wick
-# May 2021
+# May 2021 - Jan 2027
 # -------------------------------
 subsection Global
   # degree of finite elements
@@ -34,6 +34,9 @@ subsection Physical constants
   set force_structure_y   = 0.0
   
   # Mesh motion control parameter
+  # From Jan 2027 only scaling Newton's method as 
+  # test functions are removed in the code itself to 
+  # avoid back-coupling of fluid displacements to solid.
   set alpha_u = 1.0e-8  
 end
 
