@@ -3376,7 +3376,7 @@ int main (int argc, char *argv[])
     {
       dealii::deallog.depth_console (0);
       const unsigned int dim = 2;
-	    FSI::FSI_ALE_Problem<dim> flow_problem ("step-fsi.prm");      
+	    FSI::FSI_ALE_Problem<dim> flow_problem ("parameters_FSI_1_2_3_benchmarks.prm");      
       flow_problem.run ();
     }
   catch (std::exception &exc)
