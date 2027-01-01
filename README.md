@@ -24,7 +24,7 @@ This repository contains several cc files with the entire implementation, a para
 ```
 $ make release
 $ make
-$ ./step.fsi parameters_falling_ball_benchmark.prm
+$ ./step.fsi step-fsi.prm
 ```
 
 ## MUMPS compile and run
