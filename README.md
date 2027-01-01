@@ -18,7 +18,7 @@ https://www.dealii.org
 The latest tested version of this code is based on deal.II version 9.7.0 (Jan 2027)
 
 # Files, installing and running
-This repository contains several cc files with the entire implementation, a parameter file (.prm) and also mesh files (.inp). They can be run as standard tutorial examples in the deal.II library. The output is written into *.vtk files for visualization.
+This repository contains several cc files with the entire implementation (by default the CMakeLists compile step-fsi.cc only), a parameter file (.prm) and also mesh files (.inp). They can be run as standard tutorial examples in the deal.II library. The output is written into *.vtk files for visualization. Also txt files as log of the terminal output are added to compare the results.
 
 ## UMFPACK compile and run
 ```
